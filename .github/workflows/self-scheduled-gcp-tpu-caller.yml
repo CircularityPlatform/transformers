@@ -26,10 +26,11 @@ jobs:
       job: run_models_gpu
       slack_report_channel: "#tpu-hf-ci"
       runner_group: gcp-ct6e-standard-4t
-      docker: python:3.13
+      docker: huggingface/transformers-pytorch-tpu
       ci_event: Scheduled CI (TPU)
       report_repo_id: hf-gcp-tpu-internal/transformers_daily_ci
       commit_sha: ${{ github.sha }}
+      subdirs: '["models/bert", "models/gpt2", "models/vit"]'
     secrets: inherit
 
   pipeline-ci:
@@ -39,7 +40,7 @@ jobs:
       job: run_pipelines_torch_gpu
       slack_report_channel: "#tpu-hf-ci"
       runner_group: gcp-ct6e-standard-4t
-      docker: python:3.13
+      docker: huggingface/transformers-pytorch-tpu
       ci_event: Scheduled CI (TPU)
       report_repo_id: hf-gcp-tpu-internal/transformers_daily_ci
       commit_sha: ${{ github.sha }}
