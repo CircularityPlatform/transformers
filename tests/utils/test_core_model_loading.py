@@ -38,6 +38,7 @@ from transformers.core_model_loading import (
     PrefixChange,
     Split,
     SplitModulelist,
+    Transpose,
     VisionFuseAndPermuteForRope,
     VisionUnfuseAndPermuteForRope,
     WeightConverter,
@@ -289,6 +290,99 @@ class DummyRootMerged(PreTrainedModel):
 
 
 class TestConvertAndLoadStateDict(unittest.TestCase):
+    @unittest.skipUnless(torch.distributed.is_available(), "torch.distributed is required")
+    def test_dtensor_transpose_shard_on_read(self):
+        """Shard-on-read with `Transpose` slices the checkpoint's axes, then transposes the local shard.
+
+        For every scenario, loading the checkpoint through `Transpose` must match slicing the full
+        target tensor directly on every rank.
+        """
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import DeviceMesh
+        from torch.distributed.tensor import distribute_tensor
+        from torch.distributed.tensor.placement_types import _StridedShard
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        from transformers.distributed.sharding_utils import DtensorShardOperation
+
+        class _SingleParamModel(PreTrainedModel):
+            config_class = PreTrainedConfig
+
+            def __init__(self, config, shape):
+                super().__init__(config)
+                self.weight = nn.Parameter(torch.empty(shape, device="meta"))
+
+        def assert_loaded_matches_target(target, ckpt, placement, op, rank):
+            dist.init_process_group("fake", rank=rank, world_size=2, store=FakeStore())
+            try:
+                mesh = DeviceMesh("cpu", [0, 1])
+                model = _SingleParamModel(PreTrainedConfig(), target.shape)
+                model.weight = nn.Parameter(distribute_tensor(model.weight, mesh, [placement], src_data_rank=None))
+                expected = DtensorShardOperation(model.weight).shard_tensor(target)
+
+                converter = WeightConverter("weight", "weight", operations=[op])
+                info, _ = convert_and_load_state_dict_in_model(
+                    model, {"weight": ckpt}, LoadStateDictConfig(weight_mapping=[converter], dtype=torch.float32)
+                )
+                self.assertEqual(info.mismatched_keys, set())
+                self.assertEqual(info.conversion_errors, {})
+                torch.testing.assert_close(model.weight.to_local(), expected)
+            finally:
+                dist.destroy_process_group()
+
+        scenarios = [
+            # Qwen3-VL-MoE gate_up_proj: ckpt [E, H, 2I] -> model [E, 2I, H] sharded on dim 1 (strided).
+            {
+                "name": "tp_packed_colwise",
+                "target_shape": (2, 12, 6),
+                "placement": _StridedShard(1, split_factor=2),
+                "op": Transpose(1, 2, check_dims=True),
+                "ckpt_transposed": True,
+            },
+            # Qwen3-VL-MoE down_proj: ckpt [E, I, H] -> model [E, H, I] sharded on dim 2.
+            {
+                "name": "tp_rowwise",
+                "target_shape": (2, 6, 12),
+                "placement": Shard(2),
+                "op": Transpose(1, 2, check_dims=True),
+                "ckpt_transposed": True,
+            },
+            # Square local shard (2I / tp == H == 4): local [2, 4, 4] already matches target local shape,
+            # so `check_dims=True` must decide from global shapes [2, 4, 8] != [2, 8, 4] and still transpose.
+            {
+                "name": "tp_square_local_shard",
+                "target_shape": (2, 8, 4),
+                "placement": _StridedShard(1, split_factor=2),
+                "op": Transpose(1, 2, check_dims=True),
+                "ckpt_transposed": True,
+            },
+            # Already-converted checkpoint under EP (Shard(0)): local [2, 6, 4] != global [4, 6, 4],
+            # so `check_dims=True` must compare global shapes [4, 6, 4] == [4, 6, 4] and skip transposing.
+            {
+                "name": "ep_already_converted",
+                "target_shape": (4, 6, 4),
+                "placement": Shard(0),
+                "op": Transpose(1, 2, check_dims=True),
+                "ckpt_transposed": False,
+            },
+            # 2D router weight (e.g. Ernie4.5-VL-MoE gate) under FSDP (Shard(0)): ckpt [H, E] -> model [E, H].
+            {
+                "name": "fsdp_2d_transpose_0_1",
+                "target_shape": (6, 4),
+                "placement": Shard(0),
+                "op": Transpose(0, 1),
+                "ckpt_transposed": True,
+            },
+        ]
+
+        for scenario in scenarios:
+            op, shape = scenario["op"], scenario["target_shape"]
+            target = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
+            ckpt = target.transpose(op.dim0, op.dim1).contiguous() if scenario["ckpt_transposed"] else target.clone()
+            for rank in range(2):
+                with self.subTest(case=scenario["name"], rank=rank):
+                    assert_loaded_matches_target(target, ckpt, scenario["placement"], op, rank)
+
     def test_dtensor_shard_aware_mixtral_conversion_uses_only_local_experts(self):
         """Integration test: FSDP-sharded expert loading + WeightConverter.
 
